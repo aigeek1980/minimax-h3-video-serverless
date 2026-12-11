@@ -9,8 +9,15 @@ RUN pip install --no-cache-dir websocket-client boto3
 # Replace ComfyUI with the latest version — the 5.8.4-base build is too old for the
 # MiniMax H3 nodes (MiniMaxH3ReferenceToVideo, ComfySwitchNode, ResolutionSelector, ...).
 RUN rm -rf /comfyui \
-    && git clone --depth 1 https://github.com/comfyanonymous/ComfyUI.git /comfyui \
-    && pip install -r /comfyui/requirements.txt --quiet
+    && git clone --depth 1 https://github.com/comfyanonymous/ComfyUI.git /comfyui
+
+# Install ComfyUI's requirements WITHOUT touching the torch stack that ships in the base image
+# (constraints file). No --quiet and no progress bars, so the build log shows what pip is doing.
+# If ComfyUI ever needs a newer torch, this fails fast with a clear resolver error instead of
+# silently downloading several GB.
+RUN pip freeze | grep -iE '^(torch|torchvision|torchaudio)==' > /tmp/torch-pins.txt || true; \
+    echo "--- torch pins:"; cat /tmp/torch-pins.txt; \
+    pip install --progress-bar off -r /comfyui/requirements.txt -c /tmp/torch-pins.txt
 
 # ── Custom nodes (pinned to the commits used in the workflow) ────────────────
 # If a pin is not found the build continues with the default branch (warning is printed).
