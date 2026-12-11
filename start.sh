@@ -3,7 +3,10 @@ set -e
 
 # ── Hot-patch: pull latest handler & workflow from GitHub on every boot ──────
 # rp_handler.py and api-workflow.json changes never need a rebuild.
-GITHUB_RAW="https://raw.githubusercontent.com/aigeek1980/minimax-h3-video-serverless/main"
+# HANDLER_REF lets a test endpoint pull from a branch (default: main).
+HANDLER_REF="${HANDLER_REF:-main}"
+GITHUB_RAW="https://raw.githubusercontent.com/aigeek1980/minimax-h3-video-serverless/${HANDLER_REF}"
+echo "Handler source: ${HANDLER_REF}"
 
 echo "Fetching latest handler from GitHub..."
 curl -sf -o /rp_handler.py "${GITHUB_RAW}/rp_handler.py" \

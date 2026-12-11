@@ -24,12 +24,31 @@ API input schema:
   }
 
 API output schema:
-  { "video": str, "seed": int }        # base64 MP4 (with audio)
-  { "video_url": str, "seed": int }    # when S3 is configured (see below)
+  {
+    "video":         str | null,   # base64 MP4 (with audio); null when too large to inline
+    "seed":          int,
+    "filename":      str,          # swap_<job_id>.mp4
+    "format":        "mp4",
+    "size_bytes":    int,
+    "drive_file_id": str,          # only when Google Drive is configured and the upload worked
+    "drive_link":    str,
+    "drive_error":   str,          # only when the Drive upload failed (job still succeeds)
+    "video_omitted": str,          # only when "video" is null
+    "video_url":     str           # only when S3 is configured (then "video" is not returned)
+  }
+  {"error": str}                   # bad input, ComfyUI failure, or no way to deliver the result
 
-Large results: RunPod limits results to 10 MB (/run) and 20 MB (/runsync). If the
-endpoint has BUCKET_ENDPOINT_URL, BUCKET_ACCESS_KEY_ID and BUCKET_SECRET_ACCESS_KEY set
-(optionally BUCKET_NAME), the MP4 is uploaded and a presigned URL is returned instead.
+Delivery order: Google Drive first, then S3 (video_url), otherwise inline base64.
+Inline base64 is only used when it fits MAX_INLINE_MB (RunPod limits results to 10 MB on /run
+and 20 MB on /runsync). If the video is too large to inline and there is no drive_link /
+video_url, the job returns an error instead of a "success" with no usable output.
+
+Endpoint environment variables (all optional):
+  GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_REFRESH_TOKEN   all three enable Drive upload
+  GOOGLE_DRIVE_FOLDER_ID    target folder (My Drive root when unset)
+  GDRIVE_MAKE_PUBLIC        "true" = anyone-with-link can view. Leave unset for private output.
+  MAX_INLINE_MB             inline base64 limit, default 9
+  BUCKET_ENDPOINT_URL, BUCKET_ACCESS_KEY_ID, BUCKET_SECRET_ACCESS_KEY, BUCKET_NAME   S3 upload
 
 Node map (api-workflow.json):
   "201" PrimitiveStringMultiline  user prompt
@@ -58,6 +77,7 @@ import urllib.parse
 import urllib.error
 import subprocess
 import binascii
+import re
 import time
 
 logging.basicConfig(level=logging.INFO)
@@ -121,6 +141,132 @@ def download_url_to_file(url: str, path: str) -> None:
     if result.returncode != 0 or not os.path.exists(path) or os.path.getsize(path) == 0:
         raise RuntimeError(f"Download failed for {url}: {result.stderr.strip()}")
 
+VIDEO_EXTS = ('.mp4', '.webm', '.mkv', '.mov', '.avi', '.gif')
+
+# ---------------------------------------------------------------------------
+# Google Drive upload (same implementation as the I2V worker).
+# Drive REST API over urllib — no extra pip packages. Configured by env vars;
+# if absent, upload is skipped. A Drive failure never fails the job.
+# ---------------------------------------------------------------------------
+
+_gd_token = {"value": None, "expires_at": 0.0}
+
+
+def gdrive_configured():
+    return all(os.getenv(k) for k in
+               ("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_REFRESH_TOKEN"))
+
+
+def gdrive_access_token():
+    """Exchange the refresh token for an access token, cached until it expires."""
+    now = time.time()
+    if _gd_token["value"] and now < _gd_token["expires_at"] - 60:
+        return _gd_token["value"]
+
+    body = urllib.parse.urlencode({
+        "client_id": os.environ["GOOGLE_CLIENT_ID"],
+        "client_secret": os.environ["GOOGLE_CLIENT_SECRET"],
+        "refresh_token": os.environ["GOOGLE_REFRESH_TOKEN"],
+        "grant_type": "refresh_token",
+    }).encode()
+
+    req = urllib.request.Request(
+        "https://oauth2.googleapis.com/token", data=body,
+        headers={"Content-Type": "application/x-www-form-urlencoded"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            tok = json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        raise Exception(f"Drive token refresh failed ({e.code}): {e.read().decode()[:400]}")
+
+    _gd_token["value"] = tok["access_token"]
+    _gd_token["expires_at"] = now + int(tok.get("expires_in", 3600))
+    return _gd_token["value"]
+
+
+def gdrive_upload(data, filename, mime="video/mp4"):
+    """Resumable upload. Google recommends resumable above ~5MB, which video
+    comfortably exceeds. Returns the created file resource."""
+    token = gdrive_access_token()
+
+    meta = {"name": filename}
+    folder = os.getenv("GOOGLE_DRIVE_FOLDER_ID")
+    if folder:
+        meta["parents"] = [folder]
+
+    init = urllib.request.Request(
+        "https://www.googleapis.com/upload/drive/v3/files"
+        "?uploadType=resumable&supportsAllDrives=true"
+        "&fields=id,name,size,webViewLink",
+        data=json.dumps(meta).encode(),
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json; charset=UTF-8",
+            "X-Upload-Content-Type": mime,
+            "X-Upload-Content-Length": str(len(data)),
+        },
+        method="POST")
+    try:
+        with urllib.request.urlopen(init, timeout=60) as r:
+            session_url = r.headers["Location"]
+    except urllib.error.HTTPError as e:
+        raise Exception(f"Drive session init failed ({e.code}): {e.read().decode()[:400]}")
+    if not session_url:
+        raise Exception("Drive session init returned no Location header")
+
+    put = urllib.request.Request(
+        session_url, data=data,
+        headers={"Content-Type": mime, "Content-Length": str(len(data))},
+        method="PUT")
+    try:
+        with urllib.request.urlopen(put, timeout=900) as r:
+            info = json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        raise Exception(f"Drive upload failed ({e.code}): {e.read().decode()[:400]}")
+
+    if os.getenv("GDRIVE_MAKE_PUBLIC", "").lower() == "true":
+        try:
+            perm = urllib.request.Request(
+                f"https://www.googleapis.com/drive/v3/files/{info['id']}/permissions"
+                "?supportsAllDrives=true",
+                data=json.dumps({"role": "reader", "type": "anyone"}).encode(),
+                headers={"Authorization": f"Bearer {token}",
+                         "Content-Type": "application/json"},
+                method="POST")
+            urllib.request.urlopen(perm, timeout=30).close()
+            info["public"] = True
+        except Exception as e:
+            logger.warning(f"Drive uploaded but making it public failed: {e}")
+            info["public"] = False
+
+    return info
+
+
+def collect_outputs(history_outputs):
+    """Pull every saved file out of ComfyUI's history, whatever key it used.
+
+    Save nodes report results under different keys ('videos', 'images', 'gifs', ...) and
+    the key has changed across ComfyUI versions, so walk every key and treat any list of
+    dicts carrying a 'filename' as saved files.
+    """
+    found = []
+    for node_id, node_output in history_outputs.items():
+        if not isinstance(node_output, dict):
+            continue
+        for key, value in node_output.items():
+            if not isinstance(value, list):
+                continue
+            for entry in value:
+                if isinstance(entry, dict) and 'filename' in entry:
+                    found.append({
+                        'node_id': node_id,
+                        'key': key,
+                        'filename': entry['filename'],
+                        'subfolder': entry.get('subfolder', ''),
+                        'type': entry.get('type', 'output'),
+                    })
+    return found
+
 
 def resolve_aspect_ratio(value) -> str:
     key = str(value).strip().split(" ")[0]
@@ -182,15 +328,21 @@ def run_workflow(ws: websocket.WebSocket, prompt: dict) -> tuple:
             )
 
     outputs = get_history(prompt_id).get(prompt_id, {}).get("outputs", {})
-    files = outputs.get(NODE_SAVE, {}).get("images", [])
+    for nid, out in outputs.items():       # log the shape so surprises are diagnosable from logs
+        if isinstance(out, dict):
+            logger.info(f"  output node {nid}: keys={list(out.keys())}")
+
+    files = collect_outputs({NODE_SAVE: outputs.get(NODE_SAVE, {})}) or collect_outputs(outputs)
     if not files:
+        logger.error(f"No saved files in history. Raw outputs: {json.dumps(outputs)[:2000]}")
         raise RuntimeError("SaveVideo produced no output file")
-    info = files[0]
-    data = get_file_bytes(info["filename"], info.get("subfolder", ""), info.get("type", "output"))
+    videos = [f for f in files if f["filename"].lower().endswith(VIDEO_EXTS)]
+    info = (videos or files)[0]
+    data = get_file_bytes(info["filename"], info["subfolder"], info["type"])
 
     # free disk on long-lived workers
     try:
-        os.remove(os.path.join(OUTPUT_DIR, info.get("subfolder", ""), info["filename"]))
+        os.remove(os.path.join(OUTPUT_DIR, info["subfolder"], info["filename"]))
     except OSError:
         pass
     return data, info["filename"]
@@ -335,22 +487,60 @@ def handler(job: dict) -> dict:
         size_mb = len(video_bytes) / 1_048_576
         logger.info(f"[{task_id}] Done — {filename} ({size_mb:.1f} MB)")
 
-        # ── Return: S3 URL if configured, otherwise base64 ──
+        # ComfyUI restarts its file counter every job (we delete outputs), so its filename is
+        # always ..._00001_. Name the delivered file after the job instead.
+        ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else "mp4"
+        job_ref = re.sub(r"[^A-Za-z0-9._-]", "_", str(job.get("id") or task_id))
+        out_name = f"swap_{job_ref}.{ext}"
+        result = {"seed": seed, "filename": out_name, "format": ext, "size_bytes": len(video_bytes)}
+
+        # 1) Google Drive first, so the file is stored even if the response can't carry it.
+        if gdrive_configured():
+            try:
+                info = gdrive_upload(video_bytes, out_name, mime=f"video/{ext}")
+                result["drive_file_id"] = info.get("id")
+                result["drive_link"] = info.get("webViewLink")
+                logger.info(f"[{task_id}] Uploaded to Google Drive: {info.get('id')} {info.get('webViewLink', '')}")
+            except Exception as e:
+                logger.error(f"[{task_id}] Google Drive upload failed: {e}")
+                result["drive_error"] = str(e)
+        else:
+            logger.info(f"[{task_id}] Google Drive not configured — skipping upload")
+
+        # 2) S3 (unchanged behaviour): returns video_url instead of the inline video.
         if s3_configured(job):
             try:
-                url = upload_video(job, task_id, video_bytes, filename)
+                url = upload_video(job, task_id, video_bytes, out_name)
                 if url.startswith("http"):
-                    return {"video_url": url, "seed": seed}
-                logger.warning(f"[{task_id}] S3 upload returned a non-URL ({url}); falling back to base64")
+                    result["video_url"] = url
+                    return result
+                logger.warning(f"[{task_id}] S3 upload returned a non-URL ({url}); continuing")
             except Exception as e:
-                logger.warning(f"[{task_id}] S3 upload failed ({e}); falling back to base64")
+                logger.warning(f"[{task_id}] S3 upload failed ({e}); continuing")
 
-        if size_mb * 4 / 3 > 9.5:
-            logger.warning(
-                f"[{task_id}] base64 result is ~{size_mb * 4 / 3:.1f} MB: over RunPod's 10 MB /run limit "
-                f"(20 MB for /runsync). Configure S3 (BUCKET_* env vars) to return a URL instead."
-            )
-        return {"video": base64.b64encode(video_bytes).decode("utf-8"), "seed": seed}
+        # 3) Inline base64, capped (RunPod: 10 MB on /run, 20 MB on /runsync; base64 adds ~33%).
+        max_mb = os.getenv("MAX_INLINE_MB", "9")
+        if len(video_bytes) * 4 / 3 <= float(max_mb) * 1_000_000:
+            result["video"] = base64.b64encode(video_bytes).decode("utf-8")
+            return result
+
+        omitted = (f"{len(video_bytes) / 1e6:.1f} MB exceeds the inline limit (MAX_INLINE_MB={max_mb}). "
+                   f"Use drive_link to retrieve it.")
+        if result.get("drive_link"):
+            result["video"] = None
+            result["video_omitted"] = omitted
+            logger.warning(f"[{task_id}] {omitted}")
+            return result
+
+        # Too big to return and nowhere else to find it: fail loudly instead of "succeeding" empty.
+        msg = (f"Video generated ({len(video_bytes) / 1e6:.1f} MB) but cannot be delivered: it exceeds the "
+               f"inline limit (MAX_INLINE_MB={max_mb}) and there is no Drive link or S3 URL.")
+        if result.get("drive_error"):
+            msg += f" Drive upload failed: {result['drive_error']}"
+        else:
+            msg += " Configure Google Drive or S3 on the endpoint."
+        logger.error(f"[{task_id}] {msg}")
+        return {"error": msg}
 
     finally:
         for p in created:
