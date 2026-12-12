@@ -301,7 +301,7 @@
   },
   "138": {
     "inputs": {
-      "value": "Use <Video_1> as the master scene and performance. Replace the woman in <Vdieo_1> with the character sheet from <Picture_1>, preserving the character\u2019s original exactly.\n\nMatch all character details from <Picture_1>, including face, hair color, hairstyle, eye color. Preserve her identity and appearance consistently throughout.\n\nTransfer the original woman\u2019s movements, poses, position, expressions, rotation, and timing frame by frame. Preserve the original camera, framing, background, lighting, shadows, objects, and edits from <Video_1>. Maintain natural movement, correct occlusion, and consistent character details. Do not omit accessories, redesign the character, or include the reference sheet or its background. Replace only the woman; leave everything else unchanged."
+      "value": "Use <Video 1> as the master scene and performance. Replace the woman in <Video 1> with the character sheet from <Picture 1>, preserving the character\u2019s original exactly.\n\nMatch all character details from <Picture 1>, including face, hair color, hairstyle, eye color. Preserve her identity and appearance consistently throughout.\n\nTransfer the original woman\u2019s movements, poses, position, expressions, rotation, and timing frame by frame. Preserve the original camera, framing, background, lighting, shadows, objects, and edits from <Video 1>. Maintain natural movement, correct occlusion, and consistent character details. Do not omit accessories, redesign the character, or include the reference sheet or its background. Replace only the woman; leave everything else unchanged."
     },
     "class_type": "PrimitiveStringMultiline",
     "_meta": {
@@ -406,7 +406,7 @@
   "149": {
     "inputs": {
       "video": "placeholder.mp4",
-      "force_rate": 0,
+      "force_rate": 24,
       "custom_width": 0,
       "custom_height": 0,
       "frame_load_cap": 0,
