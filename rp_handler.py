@@ -27,6 +27,7 @@ API output schema:
   {
     "video":         str | null,   # base64 MP4 (with audio); null when too large to inline
     "seed":          int,
+    "final_prompt":  str,          # the exact prompt the model received (for debugging)
     "filename":      str,          # swap_<job_id>.mp4
     "format":        "mp4",
     "size_bytes":    int,
@@ -59,7 +60,8 @@ Node map (api-workflow.json):
   "115" ResolutionSelector        aspect_ratio / megapixels
   "132" PrimitiveFloat            duration
   "146" PrimitiveBoolean          lightning on/off
-  "182" H3VisionPromptor          prompt enhancer (duration, seed)
+  "182" H3VisionAnalyzer          describes the character image (text appended to the prompt)
+  "300" PreviewAny                exposes the assembled prompt -> final_prompt
   "129" RandomNoise               sampler seed
   "92"  SaveVideo                 output
 """
@@ -102,7 +104,8 @@ NODE_VIDEO     = "149"
 NODE_RES       = "115"
 NODE_DURATION  = "132"
 NODE_LIGHTNING = "146"
-NODE_PROMPTOR  = "182"
+NODE_VISION    = "182"
+NODE_PROMPT_PREVIEW = "300"
 NODE_NOISE     = "129"
 NODE_SAVE      = "92"
 
@@ -306,7 +309,7 @@ def get_history(prompt_id: str) -> dict:
 
 
 def run_workflow(ws: websocket.WebSocket, prompt: dict) -> tuple:
-    """Queue prompt, wait for completion, return (video_bytes, filename) from the SaveVideo node."""
+    """Queue prompt, wait for completion, return (video_bytes, filename, final_prompt)."""
     prompt_id = queue_prompt(prompt)
     logger.info(f"Queued prompt_id={prompt_id}")
 
@@ -345,7 +348,8 @@ def run_workflow(ws: websocket.WebSocket, prompt: dict) -> tuple:
         os.remove(os.path.join(OUTPUT_DIR, info["subfolder"], info["filename"]))
     except OSError:
         pass
-    return data, info["filename"]
+    texts = outputs.get(NODE_PROMPT_PREVIEW, {}).get("text") or [None]
+    return data, info["filename"], texts[0]
 
 
 def s3_configured(job: dict) -> bool:
@@ -446,7 +450,7 @@ def handler(job: dict) -> dict:
 
         # ── Patch workflow ──
         wf = json.loads(json.dumps(WORKFLOW_TEMPLATE))   # deep copy
-        wf[NODE_PROMPT]["inputs"]["value"]            = extra_prompt
+        wf[NODE_PROMPT]["inputs"]["value"]            = f"\n\n{extra_prompt}" if extra_prompt else ""
         wf[NODE_IMAGE]["inputs"]["image"]             = img_path
         if has_image2:
             wf[NODE_IMAGE2] = {"class_type": "LoadImage", "inputs": {"image": img2_path}}
@@ -458,8 +462,7 @@ def handler(job: dict) -> dict:
         wf[NODE_RES]["inputs"]["megapixels"]          = megapixels
         wf[NODE_DURATION]["inputs"]["value"]          = duration
         wf[NODE_LIGHTNING]["inputs"]["value"]         = lightning
-        wf[NODE_PROMPTOR]["inputs"]["duration"]       = duration
-        wf[NODE_PROMPTOR]["inputs"]["seed"]           = seed
+        wf[NODE_VISION]["inputs"]["seed"]             = seed
         wf[NODE_NOISE]["inputs"]["noise_seed"]        = seed
 
         # ── Connect WebSocket (retry up to 5 min — ComfyUI may still be starting) ──
@@ -478,7 +481,7 @@ def handler(job: dict) -> dict:
 
         # ── Run ──
         try:
-            video_bytes, filename = run_workflow(ws, wf)
+            video_bytes, filename, final_prompt = run_workflow(ws, wf)
         except RuntimeError as e:
             return {"error": str(e)}
         finally:
@@ -492,7 +495,9 @@ def handler(job: dict) -> dict:
         ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else "mp4"
         job_ref = re.sub(r"[^A-Za-z0-9._-]", "_", str(job.get("id") or task_id))
         out_name = f"swap_{job_ref}.{ext}"
-        result = {"seed": seed, "filename": out_name, "format": ext, "size_bytes": len(video_bytes)}
+        result = {"seed": seed, "filename": out_name, "format": ext, "size_bytes": len(video_bytes),
+                  "final_prompt": final_prompt}
+        logger.info(f"[{task_id}] final prompt:\n{final_prompt}")
 
         # 1) Google Drive first, so the file is stored even if the response can't carry it.
         if gdrive_configured():

@@ -481,39 +481,23 @@
     }
   },
   "182": {
+    "class_type": "H3VisionAnalyzer",
     "inputs": {
-      "text_encoder": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
-      "user_idea": [
-        "199",
-        0
-      ],
-      "task_type": "Auto",
-      "duration": 5,
-      "vision_mode": "subject_identity_only",
-      "seed": 44892368,
-      "temperature": 0,
-      "top_p": 1,
-      "top_k": 0,
-      "max_tokens": 1024,
-      "variants": 1,
-      "use_default_template": false,
-      "keep_model_loaded": true,
-      "extra_instructions": "",
-      "custom_system_prompt": "",
       "clip": [
         "180",
         0
       ],
+      "text_encoder": "<none - use CLIP input>",
       "images.image_0": [
         "169",
         0
-      ]
-    },
-    "class_type": "H3VisionPromptor",
-    "_meta": {
-      "title": "H3 Vision Promptor (Local VLM)",
-      "aux_id": "benjiyaya/ComfyUI-H3-VisionPromptor",
-      "ver": "24a3671baf08a13dac92d48b91641f472b8ac6a4"
+      ],
+      "vision_mode": "subject_identity_only",
+      "custom_prompt": "",
+      "seed": 44892368,
+      "temperature": 0.0,
+      "max_tokens": 1024,
+      "keep_model_loaded": true
     }
   },
   "194": {
@@ -524,7 +508,7 @@
       ],
       "string_b": [
         "182",
-        1
+        0
       ],
       "delimiter": ""
     },
@@ -541,8 +525,8 @@
         "154",
         0
       ],
-      "string_b": "picture 1 person is as below: ",
-      "delimiter": " "
+      "string_b": "Character in <Picture 1>: ",
+      "delimiter": "\n\n"
     },
     "class_type": "StringConcatenate",
     "_meta": {
@@ -560,6 +544,15 @@
       "title": "Input Text (Prompt)",
       "cnr_id": "comfy-core",
       "ver": "0.33.0"
+    }
+  },
+  "300": {
+    "class_type": "PreviewAny",
+    "inputs": {
+      "source": [
+        "194",
+        0
+      ]
     }
   }
 }
